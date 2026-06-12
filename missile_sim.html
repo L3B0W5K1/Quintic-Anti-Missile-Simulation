@@ -1,0 +1,500 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Quintic Anti-Missile Simulation</title>
+<style>
+  body { margin: 0; overflow: hidden; background: #0a0e1a; font-family: -apple-system, monospace; color: #ccd; }
+  canvas { display: block; }
+  #hud, #controls, #stats {
+    position: absolute; padding: 14px 16px; border-radius: 6px;
+    background: rgba(15, 22, 35, 0.85); border: 1px solid #2a3a55;
+    font-size: 13px; line-height: 1.6; backdrop-filter: blur(8px);
+  }
+  #hud  { top: 16px; left: 16px; min-width: 240px; }
+  #controls { top: 16px; right: 16px; min-width: 240px; }
+  #stats { bottom: 16px; left: 16px; min-width: 240px; }
+  h3 { margin: 0 0 8px 0; font-size: 12px; letter-spacing: 1px; color: #6cf; text-transform: uppercase; }
+  button { background: #1a4a7a; color: #cfe; border: 1px solid #3a6a9a; padding: 6px 12px;
+    font-size: 12px; border-radius: 3px; cursor: pointer; margin: 3px 4px 3px 0; }
+  button:hover { background: #2a5a8a; }
+  button.danger { background: #7a2a2a; border-color: #9a3a3a; }
+  button.danger:hover { background: #8a3a3a; }
+  label { display: flex; justify-content: space-between; gap: 8px; align-items: center; margin: 4px 0; }
+  input[type=range] { width: 110px; }
+  input[type=checkbox] { accent-color: #4af; }
+  .val { color: #6cf; font-variant-numeric: tabular-nums; min-width: 50px; text-align: right; }
+  .ok { color: #4f8; } .bad { color: #f66; } .warn { color: #fc4; }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+
+<div id="hud">
+  <h3>Telemetry</h3>
+  <div id="hudContent">Press LAUNCH to start</div>
+</div>
+
+<div id="controls">
+  <h3>Controls</h3>
+  <button id="launchBtn">Launch</button>
+  <button id="resetBtn" class="danger">Reset</button>
+  <button id="batchBtn">Run 50 trials</button>
+  <label>Max accel <span class="val"><span id="accelVal">200</span> m/s²</span></label>
+  <input type="range" id="accelSlider" min="50" max="500" value="200" style="width:100%">
+  <label>Max speed <span class="val"><span id="speedVal">400</span> m/s</span></label>
+  <input type="range" id="speedSlider" min="150" max="800" value="400" style="width:100%">
+  <label>Replan interval <span class="val"><span id="replanVal">0.30</span> s</span></label>
+  <input type="range" id="replanSlider" min="5" max="100" value="30" style="width:100%">
+  <label><span>Threat evasion</span><input type="checkbox" id="evasionChk" checked></label>
+  <label><span>Show predicted intercept</span><input type="checkbox" id="markerChk" checked></label>
+</div>
+
+<div id="stats">
+  <h3>Batch Statistics</h3>
+  <div id="statsContent">No batch run yet</div>
+</div>
+
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+}}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ============================================================
+//  QUINTIC POLYNOMIAL TRAJECTORY PLANNER
+//  Solves the boundary-value problem:
+//    p(0)=p0, p'(0)=v0, p''(0)=a0
+//    p(T)=pe, p'(T)=ve, p''(T)=ae
+//  for a polynomial p(t) = c0 + c1 t + c2 t² + c3 t³ + c4 t⁴ + c5 t⁵
+// ============================================================
+function planQuintic1D(p0, v0, a0, pe, ve, ae, T) {
+  // First three coefficients come directly from initial conditions
+  const c0 = p0;
+  const c1 = v0;
+  const c2 = a0 / 2;
+
+  // Remaining three solved from the 3x3 system arising from terminal BCs.
+  // Closed-form result (verified algebraically):
+  const T2 = T*T, T3 = T2*T, T4 = T3*T, T5 = T4*T;
+  const b0 = pe - c0 - c1*T - c2*T2;
+  const b1 = ve - c1 - 2*c2*T;
+  const b2 = ae - 2*c2;
+  const c3 =  10*b0/T3 -  4*b1/T2 +    b2/(2*T);
+  const c4 = -15*b0/T4 +  7*b1/T3 -    b2/T2;
+  const c5 =   6*b0/T5 -  3*b1/T4 +    b2/(2*T3);
+  return [c0, c1, c2, c3, c4, c5];
+}
+
+const evalP   = (c,t) => c[0] + c[1]*t + c[2]*t*t + c[3]*t**3 + c[4]*t**4 + c[5]*t**5;
+const evalV   = (c,t) => c[1] + 2*c[2]*t + 3*c[3]*t*t + 4*c[4]*t**3 + 5*c[5]*t**4;
+const evalA   = (c,t) => 2*c[2] + 6*c[3]*t + 12*c[4]*t*t + 20*c[5]*t**3;
+
+// 3D extension: independent quintic per axis
+function planQuintic3D(p0, v0, a0, pe, ve, ae, T, t0) {
+  return {
+    x: planQuintic1D(p0.x, v0.x, a0.x, pe.x, ve.x, ae.x, T),
+    y: planQuintic1D(p0.y, v0.y, a0.y, pe.y, ve.y, ae.y, T),
+    z: planQuintic1D(p0.z, v0.z, a0.z, pe.z, ve.z, ae.z, T),
+    T, t0
+  };
+}
+function trajP(tr, t) {
+  const u = Math.min(Math.max(t - tr.t0, 0), tr.T);
+  return new THREE.Vector3(evalP(tr.x,u), evalP(tr.y,u), evalP(tr.z,u));
+}
+function trajV(tr, t) {
+  const u = Math.min(Math.max(t - tr.t0, 0), tr.T);
+  return new THREE.Vector3(evalV(tr.x,u), evalV(tr.y,u), evalV(tr.z,u));
+}
+function trajA(tr, t) {
+  const u = Math.min(Math.max(t - tr.t0, 0), tr.T);
+  return new THREE.Vector3(evalA(tr.x,u), evalA(tr.y,u), evalA(tr.z,u));
+}
+
+// ============================================================
+//  THREAT MISSILE
+//  Piecewise quintic toward target with random jinks + evasion
+// ============================================================
+class ThreatMissile {
+  constructor(start, target) {
+    this.p = start.clone();
+    this.v = new THREE.Vector3();
+    this.a = new THREE.Vector3();
+    this.target = target.clone();
+    this.alive = true;
+    this.t = 0;
+    this.trail = [start.clone()];
+    this.evasive = true;
+    this.segDur = 1.0;
+    this.planSegment(null);
+  }
+
+  planSegment(interceptor) {
+    const T = this.segDur;
+    const toTarget = this.target.clone().sub(this.p);
+    const dist = toTarget.length();
+    // Aim partway toward target (so subsequent segments continue)
+    const progress = Math.min(0.65, T * 220 / Math.max(dist, 1));
+    const endpoint = this.p.clone().add(toTarget.clone().multiplyScalar(progress));
+
+    // Direction of flight for perpendicular jinks
+    const flight = (this.v.length() > 1 ? this.v : toTarget).clone().normalize();
+    let perp = new THREE.Vector3(Math.random()-0.5, Math.random()-0.5, Math.random()-0.5);
+    perp.sub(flight.clone().multiplyScalar(perp.dot(flight))).normalize();
+    endpoint.add(perp.multiplyScalar(25 + Math.random() * 35));
+
+    // Evasive maneuver away from interceptor's predicted intercept point
+    if (this.evasive && interceptor && interceptor.intercept) {
+      const away = this.p.clone().sub(interceptor.intercept).normalize();
+      away.sub(flight.clone().multiplyScalar(away.dot(flight)));
+      endpoint.add(away.multiplyScalar(70));
+    }
+
+    // Terminal velocity continues toward target
+    const endV = this.target.clone().sub(endpoint).normalize().multiplyScalar(200);
+
+    this.traj = planQuintic3D(this.p, this.v, this.a,
+                              endpoint, endV, new THREE.Vector3(),
+                              T, this.t);
+    this.segEnd = this.t + T;
+  }
+
+  update(t, interceptor) {
+    if (!this.alive) return;
+    this.t = t;
+    if (t >= this.segEnd) this.planSegment(interceptor);
+    this.p.copy(trajP(this.traj, t));
+    this.v.copy(trajV(this.traj, t));
+    this.a.copy(trajA(this.traj, t));
+    this.trail.push(this.p.clone());
+    if (this.trail.length > 600) this.trail.shift();
+    if (this.p.y < 0) this.alive = false;
+    if (this.p.distanceTo(this.target) < 12) this.alive = false;
+  }
+}
+
+// ============================================================
+//  INTERCEPTOR
+//  Quintic guidance with receding-horizon replan
+// ============================================================
+class Interceptor {
+  constructor(start, threat, params) {
+    this.p = start.clone();
+    this.v = new THREE.Vector3();
+    this.a = new THREE.Vector3();
+    this.threat = threat;
+    this.maxAccel = params.maxAccel;
+    this.maxSpeed = params.maxSpeed;
+    this.replanInterval = params.replanInterval;
+    this.alive = true;
+    this.t = 0;
+    this.trail = [start.clone()];
+    this.intercept = null;
+    this.interceptTime = 0;
+    this.lastReplan = -Infinity;
+    this.replan();
+  }
+
+  // Use threats current segment to predict its position at absolute time tAbs.
+  // Beyond the segment end, linearly extrapolate using terminal velocity.
+  predictThreat(tAbs) {
+    const tr = this.threat.traj;
+    if (!tr) return this.threat.p.clone();
+    const local = tAbs - tr.t0;
+    if (local < tr.T) return trajP(tr, tAbs);
+    const pEnd = trajP(tr, tr.t0 + tr.T);
+    const vEnd = trajV(tr, tr.t0 + tr.T);
+    return pEnd.add(vEnd.multiplyScalar(local - tr.T));
+  }
+  predictThreatVel(tAbs) {
+    const tr = this.threat.traj;
+    if (!tr) return this.threat.v.clone();
+    const clamped = Math.min(tAbs, tr.t0 + tr.T);
+    return trajV(tr, clamped);
+  }
+
+  // Iteratively solve for intercept time: dist(p_intercept, p_now) ≈ maxSpeed * T
+  solveInterceptTime() {
+    let T = 2.0;
+    for (let i = 0; i < 12; i++) {
+      const future = this.predictThreat(this.t + T);
+      const dist = future.distanceTo(this.p);
+      const newT = (dist / this.maxSpeed) * 1.15; // slight slack for curved path
+      if (Math.abs(newT - T) < 0.03) { T = newT; break; }
+      T = newT;
+    }
+    return Math.max(0.4, Math.min(T, 12));
+  }
+
+  replan() {
+    if (!this.threat.alive) return;
+    const T = this.solveInterceptTime();
+    this.intercept = this.predictThreat(this.t + T);
+    const endV = this.predictThreatVel(this.t + T); // match velocity at intercept
+    this.traj = planQuintic3D(this.p, this.v, this.a,
+                              this.intercept, endV, new THREE.Vector3(),
+                              T, this.t);
+    this.interceptTime = this.t + T;
+    this.lastReplan = this.t;
+  }
+
+  update(t) {
+    if (!this.alive) return;
+    this.t = t;
+    if (t - this.lastReplan > this.replanInterval && this.threat.alive) this.replan();
+    if (!this.traj) return;
+
+    // Follow the planned quintic directly
+    const p = trajP(this.traj, t);
+    const v = trajV(this.traj, t);
+    const a = trajA(this.traj, t);
+
+    // Track command saturation for diagnostics
+    this.commandAccel = a.length();
+    this.saturated = this.commandAccel > this.maxAccel;
+
+    this.p.copy(p);
+    this.v.copy(v);
+    this.a.copy(a);
+    this.trail.push(this.p.clone());
+    if (this.trail.length > 600) this.trail.shift();
+  }
+}
+
+// ============================================================
+//  THREE.JS SCENE
+// ============================================================
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x070b14);
+scene.fog = new THREE.Fog(0x070b14, 1200, 3500);
+
+const camera = new THREE.PerspectiveCamera(55, innerWidth/innerHeight, 1, 6000);
+camera.position.set(900, 600, 1100);
+
+const renderer = new THREE.WebGLRenderer({canvas: document.getElementById('scene'), antialias: true});
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+
+const orbit = new OrbitControls(camera, renderer.domElement);
+orbit.target.set(0, 100, 0);
+orbit.enableDamping = true;
+
+scene.add(new THREE.AmbientLight(0x445588, 0.8));
+const sun = new THREE.DirectionalLight(0xffeecc, 0.9);
+sun.position.set(600, 1000, 400);
+scene.add(sun);
+
+// Ground
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(4000, 4000),
+  new THREE.MeshStandardMaterial({color: 0x0e1a26, roughness: 1})
+);
+ground.rotation.x = -Math.PI/2;
+scene.add(ground);
+scene.add(new THREE.GridHelper(4000, 80, 0x1f3550, 0x152535));
+
+// Protected asset
+const asset = new THREE.Group();
+const base = new THREE.Mesh(
+  new THREE.CylinderGeometry(35, 50, 30, 16),
+  new THREE.MeshStandardMaterial({color: 0x2a4a6a})
+);
+base.position.y = 15;
+const dome = new THREE.Mesh(
+  new THREE.SphereGeometry(30, 16, 12, 0, Math.PI*2, 0, Math.PI/2),
+  new THREE.MeshStandardMaterial({color: 0x4cf, emissive: 0x123, metalness: 0.6, roughness: 0.3})
+);
+dome.position.y = 30;
+asset.add(base); asset.add(dome);
+scene.add(asset);
+const ASSET_POS = new THREE.Vector3(0, 30, 0);
+
+// Threat & interceptor meshes
+const threatMesh = new THREE.Mesh(
+  new THREE.ConeGeometry(8, 28, 12),
+  new THREE.MeshStandardMaterial({color: 0xff3a3a, emissive: 0x661111})
+);
+scene.add(threatMesh);
+
+const intMesh = new THREE.Mesh(
+  new THREE.ConeGeometry(7, 24, 12),
+  new THREE.MeshStandardMaterial({color: 0x3aaaff, emissive: 0x114466})
+);
+scene.add(intMesh);
+
+const interceptMarker = new THREE.Mesh(
+  new THREE.SphereGeometry(12, 12, 8),
+  new THREE.MeshBasicMaterial({color: 0xffee44, wireframe: true})
+);
+scene.add(interceptMarker);
+
+// Trails
+function makeTrail(color) {
+  const geom = new THREE.BufferGeometry();
+  const mat = new THREE.LineBasicMaterial({color, transparent: true, opacity: 0.85});
+  return new THREE.Line(geom, mat);
+}
+const threatTrail = makeTrail(0xff7777);
+const intTrail = makeTrail(0x77bbff);
+scene.add(threatTrail); scene.add(intTrail);
+function updateTrail(line, pts) {
+  const arr = new Float32Array(pts.length * 3);
+  for (let i = 0; i < pts.length; i++) {
+    arr[3*i] = pts[i].x; arr[3*i+1] = pts[i].y; arr[3*i+2] = pts[i].z;
+  }
+  line.geometry.setAttribute('position', new THREE.BufferAttribute(arr, 3));
+  line.geometry.computeBoundingSphere();
+}
+
+// Orient cones along velocity
+function orient(mesh, v) {
+  if (v.length() < 0.01) return;
+  const up = new THREE.Vector3(0,1,0);
+  const dir = v.clone().normalize();
+  mesh.quaternion.setFromUnitVectors(up, dir);
+}
+
+// ============================================================
+//  SIMULATION ORCHESTRATION
+// ============================================================
+const params = { maxAccel: 200, maxSpeed: 400, replanInterval: 0.3, evasion: true, showMarker: true };
+let threat = null, interceptor = null, simTime = 0, running = false;
+let result = null, minDist = Infinity, peakAccel = 0;
+
+function spawnScenario() {
+  const angle = Math.random() * Math.PI * 2;
+  const dist = 1000 + Math.random() * 400;
+  const height = 500 + Math.random() * 400;
+  const start = new THREE.Vector3(Math.cos(angle)*dist, height, Math.sin(angle)*dist);
+  threat = new ThreatMissile(start, ASSET_POS);
+  threat.evasive = params.evasion;
+  interceptor = new Interceptor(new THREE.Vector3(0, 8, 0), threat, params);
+  simTime = 0; result = null; minDist = Infinity; peakAccel = 0;
+}
+
+function launch() {
+  spawnScenario();
+  running = true;
+}
+
+function reset() {
+  running = false; result = null;
+  threat = null; interceptor = null;
+  threatMesh.visible = false; intMesh.visible = false; interceptMarker.visible = false;
+  updateTrail(threatTrail, []); updateTrail(intTrail, []);
+  updateHUD();
+}
+
+// Headless step: same as live step but without rendering, for batch trials
+function stepOnce(dt) {
+  simTime += dt;
+  threat.update(simTime, interceptor);
+  interceptor.update(simTime);
+  const d = threat.p.distanceTo(interceptor.p);
+  if (d < minDist) minDist = d;
+  peakAccel = Math.max(peakAccel, interceptor.commandAccel || 0);
+  if (d < 15 && threat.alive) { result = 'intercept'; threat.alive = false; running = false; return; }
+  if (!threat.alive) { result = minDist < 15 ? 'intercept' : 'miss'; running = false; return; }
+  if (simTime > 18) { result = minDist < 15 ? 'intercept' : 'miss'; running = false; }
+}
+
+async function runBatch(N) {
+  const wasRunning = running; running = false;
+  const results = [];
+  for (let i = 0; i < N; i++) {
+    spawnScenario();
+    running = true;
+    while (running) stepOnce(0.02);
+    results.push({result, minDist, peakAccel, time: simTime});
+  }
+  const hits = results.filter(r => r.result === 'intercept').length;
+  const meanCPA = results.reduce((s,r)=>s+r.minDist,0) / N;
+  const meanPeak = results.reduce((s,r)=>s+r.peakAccel,0) / N;
+  document.getElementById('statsContent').innerHTML = `
+    <div>Trials: <span class="val">${N}</span></div>
+    <div>Hits: <span class="ok">${hits}</span> / Misses: <span class="bad">${N-hits}</span></div>
+    <div>Success rate: <span class="val">${(hits/N*100).toFixed(1)}%</span></div>
+    <div>Mean CPA: <span class="val">${meanCPA.toFixed(1)} m</span></div>
+    <div>Mean peak |a|: <span class="val">${meanPeak.toFixed(0)} m/s²</span></div>
+  `;
+  reset();
+}
+
+// ============================================================
+//  UI WIRING
+// ============================================================
+document.getElementById('launchBtn').onclick = launch;
+document.getElementById('resetBtn').onclick = reset;
+document.getElementById('batchBtn').onclick = () => runBatch(50);
+const accelSlider = document.getElementById('accelSlider');
+const speedSlider = document.getElementById('speedSlider');
+const replanSlider = document.getElementById('replanSlider');
+accelSlider.oninput = e => { params.maxAccel = +e.target.value; document.getElementById('accelVal').textContent = e.target.value; if (interceptor) interceptor.maxAccel = params.maxAccel; };
+speedSlider.oninput = e => { params.maxSpeed = +e.target.value; document.getElementById('speedVal').textContent = e.target.value; if (interceptor) interceptor.maxSpeed = params.maxSpeed; };
+replanSlider.oninput = e => { params.replanInterval = +e.target.value / 100; document.getElementById('replanVal').textContent = params.replanInterval.toFixed(2); if (interceptor) interceptor.replanInterval = params.replanInterval; };
+document.getElementById('evasionChk').onchange = e => { params.evasion = e.target.checked; if (threat) threat.evasive = params.evasion; };
+document.getElementById('markerChk').onchange = e => { params.showMarker = e.target.checked; };
+
+function updateHUD() {
+  const el = document.getElementById('hudContent');
+  if (!threat || !interceptor) { el.innerHTML = 'Press LAUNCH to start'; return; }
+  const d = threat.alive ? threat.p.distanceTo(interceptor.p) : minDist;
+  let status = '<span class="warn">TRACKING</span>';
+  if (result === 'intercept') status = '<span class="ok">✓ INTERCEPTED</span>';
+  else if (result === 'miss') status = '<span class="bad">✗ MISSED</span>';
+  el.innerHTML = `
+    <div>Status: ${status}</div>
+    <div>Sim time: <span class="val">${simTime.toFixed(2)} s</span></div>
+    <div>Range: <span class="val">${d.toFixed(1)} m</span></div>
+    <div>Min CPA: <span class="val">${minDist.toFixed(1)} m</span></div>
+    <div>Threat |v|: <span class="val">${threat.v.length().toFixed(0)} m/s</span></div>
+    <div>Int |v|: <span class="val">${interceptor.v.length().toFixed(0)} m/s</span></div>
+    <div>Int cmd |a|: <span class="${interceptor.saturated?'bad':'val'}">${(interceptor.commandAccel||0).toFixed(0)} m/s²</span></div>
+  `;
+}
+
+// ============================================================
+//  MAIN LOOP — fixed timestep physics, decoupled from rendering
+// ============================================================
+const clock = new THREE.Clock();
+const DT = 0.02; let acc = 0;
+
+function frame() {
+  requestAnimationFrame(frame);
+  const ft = Math.min(clock.getDelta(), 0.1);
+  if (running) {
+    acc += ft;
+    while (acc >= DT && running) { stepOnce(DT); acc -= DT; }
+  }
+  if (threat && interceptor) {
+    threatMesh.position.copy(threat.p); threatMesh.visible = threat.alive; orient(threatMesh, threat.v);
+    intMesh.position.copy(interceptor.p); orient(intMesh, interceptor.v);
+    if (interceptor.intercept && params.showMarker && threat.alive) {
+      interceptMarker.position.copy(interceptor.intercept);
+      interceptMarker.visible = true;
+    } else interceptMarker.visible = false;
+    updateTrail(threatTrail, threat.trail);
+    updateTrail(intTrail, interceptor.trail);
+    updateHUD();
+  }
+  orbit.update();
+  renderer.render(scene, camera);
+}
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+reset();
+frame();
+</script>
+</body>
+</html>
